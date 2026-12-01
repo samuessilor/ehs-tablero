@@ -444,6 +444,42 @@ module.exports = {
     ({ anio, mes } = alCorte(ctx, anio, mes));
     if (anio !== ctx.anio) return null;
 
+    // Ambito valido (ya tiene fila en ehs.v_ambito) pero sin NINGUNA lectura
+    // todavia -- las 7 Agencias por pais recien dadas de alta (postgres/10_
+    // agencias_pais_estructura.sql) son el primer caso real. mes_ef_calc de
+    // mas abajo no puede resolver un mes cuando no hay ninguna fila con la
+    // que comparar (mes llega en null desde alCorte) y devolvia null -> 404
+    // -- "ambito sin dato" no es "ambito invalido".
+    if (ctx.corte == null) {
+      const { rows: nombreRows } = await consulta(`select ${nombreAmbitoSql('$1')} as nombre`, [
+        ambito,
+      ]);
+      const nombre = nombreRows[0]?.nombre ?? ambito;
+      const { rows: kpiDefs } = await consulta(
+        `select k.kpi_id, k.kpi, k.unidad, k.familia, k.formato
+           from ref.dim_kpi k where k.area = 'ehs' order by k.orden`
+      );
+      return {
+        ...cabecera(ctx),
+        ambito: { id: ambito, nombre },
+        kpi: kpiDefs.map((k) => ({
+          kpi_id: k.kpi_id,
+          kpi: k.kpi,
+          unidad: k.unidad,
+          familia: k.familia,
+          dec: decimales(k.formato),
+          valor: null,
+          valor_mes: null,
+          meta: null,
+          es_referencia: false,
+          brecha_pct: null,
+          estado: 'sin_dato',
+          serie_ytd: [],
+        })),
+        correcciones: metadatos().correcciones.filter((c) => c.anio === anio),
+      };
+    }
+
     const ambitoMeta = META_DE_AMBITO[ambito] ?? null;
 
     const { rows: generalRows } = await consulta(
@@ -664,7 +700,11 @@ module.exports = {
       [anio, ctx.corte, ambito, ambitoMeta, kpi]
     );
     const def = defRows[0];
-    if (!def || !def.hay_serie) return null;
+    // def siempre sale de ref.dim_kpi (no depende de mensual): hay_serie=0
+    // solo dice que el ambito todavia no tiene ninguna lectura, no que el
+    // kpi/ambito sean invalidos -- antes de este chequeo eso devolvia null
+    // (404) para cualquier ambito recien dado de alta sin datos.
+    if (!def) return null;
 
     const { rows: meses } = await consulta(
       `${cteYtdMensual('$1', '$3', '$2')}
@@ -1324,7 +1364,10 @@ module.exports = {
         group by la.num_mes, la.magnitud_id`,
       [anio, ambito, ctx.corte]
     );
-    if (!def || !lecturas.length) return null;
+    // lecturas.length === 0 solo dice que el ambito todavia no tiene ninguna
+    // lectura (igual que en panorama/serieMensual) -- la vista "06 Datos"
+    // debe mostrar sitios/magnitudes/kpis igual, con meses: [] en vez de 404.
+    if (!def) return null;
 
     const { rows: valores } = await consulta(
       `select m.num_mes, m.kpi_id,
